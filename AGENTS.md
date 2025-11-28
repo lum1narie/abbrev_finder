@@ -1,141 +1,75 @@
-# AI Agent Context: truncate_cmd_rs
+# AI Agent Context: abbrev_finder
 
 ## Project Overview
 
-TODO:
+Rust CLI prototype that will compute minimal unique abbreviations for a list of words. `src/main.rs` is the entry point (currently a stub that prints `Hello Rust!`), and `src/finder.rs` hosts `AbbrevFinder` with lookup-table helpers and unit tests describing the expected behavior.
 
 ## Tech Stack
 
 - **Language:** Rust
-- **Environment Management:** Nix Flakes
+- **Dependency management:** Cargo
+- **Environment management:** Nix Flakes (flake.nix + crane)
+- **Helper tooling:** justfile, markdownlint-cli2, taplo, nixpkgs-fmt
 
-## Code Rule
+1. Run `nix develop` from the project root to install the toolchain and helper utilities (just, markdownlint-cli2, taplo, nixpkgs-fmt).
+2. Execute any build/test/format commands from within that shell (very thin shell, so re-run `nix develop` if you open a new terminal).
 
-- Documentation
-  - If exists, include Arguments, Returns, and Exceptions in function documentation
-    - Also describe any unpredictable behavior
-      that may arise from the overview.
-  - Don't write too many. Keep simple and clear.
-- Strive to keep every line of code and documentation within 80
-  characters whenever possible. If allowed by context or grammar, use
-  line breaks to meet the character limit.
+## Useful Commands
 
-## AI Chat Rule
+### Building & Running
+- `nix build` (release build via Crane + nixpkgs)
+- `nix run .#default` (runs the default binary)
+- `just build`, `just build-release` (wrapped Cargo builds)
+- `just run -- <args>` / `just run-release -- <args>` (pass-through to `cargo run`)
 
-- The AI must respond in the same language as the
-  user's prompt.
-  - Therefore, please think according to the following steps:
-    1. First, internally translate the user's prompt into English.
-    1. When Answering:
-       1. Internally prepare the response in English.
-       1. Finally, translate the response into the user's prompt
-          language and display it.
+### Formatting & Linting
+- `just fmt` (runs `cargo fmt`, `taplo format`, `nixpkgs-fmt .`, `markdownlint-cli2 --fix .`)
+- `just lint` (runs `cargo clippy --all-targets --no-deps`)
+- `just clippy-fix` (clippy with `--fix`/`--allow-staged`)
+- `just check` (depends on `lint`, then `cargo fmt -- --check`, `nixpkgs-fmt --check .`, `markdownlint-cli2 --fix .`)
+- `cargo fmt`, `cargo clippy`, `cargo test` can run directly inside `nix develop` for quick checks.
 
-## Development Environment
+### Testing
+- `cargo test` or `nix flake check` (flake check runs formatting, linting, doc, nextest, etc.).
+- Tests live inside `src/finder.rs`; add new helper/unit tests when expanding finder logic.
 
-The development environment is fully managed by Nix to ensure
-reproducibility.
+## Project Structure
 
-1. **Setup:** Run `nix develop` in the project root. This command will
-   install all necessary dependencies, including Python and the
-   required packages, into a temporary shell.
-1. **Execution:** All development commands, including running the
-   script, should be executed within this shell.
+- `src/main.rs`: currently prints a placeholder string but will eventually parse CLI arguments and invoke `AbbrevFinder::find`.
+- `src/finder.rs`: contains `AbbrevFinder` (pub(crate)) with `build_position_maps` (HashMap lookup tables per word) and a `find` stub; unit tests describe how abbreviations should behave.
+- Tooling/config files: `justfile` (command aliases), `flake.nix` (Nix flake definitions with crane), `clippy.toml`, `.markdownlint-cli2.jsonc`, `.direnv/` (Nix-specific). There is no README yet, but updates affecting users should create/modify one.
 
-## Key Files
+## Style & Conventions
 
-- `flake.nix`: Manages the Nix environment and provides development commands.
-- `src/main.rs`: Main application entry point.
+- Keep Rust/markdown text within ~80 characters when practical (instructions repeated in existing docs).
+- Document functions with Arguments/Returns/Exceptions if exists and sections plus notes on unpredictable behavior.
+- Prefer descriptive names like `AbbrevFinder`, `build_position_maps`; follow existing camel case and snake case conventions.
+- Tests should live near the code under `#[cfg(test)]` unless a new crate-level suite justifies `tests/` (only add tests there when creating new public functionality).
+- Comments/documentation must stay in English.
 
-## Development Workflow
+## Project-Specific Gotchas
 
-- **Build**
-  - `nix build`: Release build
-- **Running the script:**
-  - `nix run .#defualt`: Run the binary
+- The crate currently warns about dead code (unused `AbbrevFinder` and helper functions); make sure new logic uses the API so rustc warnings disappear.
+- Doc warnings are enabled (`-W missing-docs`), so keep crate/module-level documentation up to date.
+- `just fmt` includes `taplo` and `markdownlint-cli2`; expect formatting steps that touch non-Rust files.
+- When adding new dependencies, update both Cargo.toml and ensure they work in the Nix dev shell (update flake inputs if needed).
 
-### Development AI Rule
+## AI Agent Rules from Memory
 
-- Testing
-  - Add test in `./tests` diretctories if you make new function.
-  - Never change the things already exists in `./tests`.
-    - Only unless the function specification change is directly
-      requested in the prompt.
-- Language
-  - Write comments and documentations in **English**.
-- Document
-  - If you make changes that affect users, **update `README.md`**.
-  - If you define new types or functions, write documentation.
-- Git
-  - Never try to run the `git` command unless the user directly,
-    or nix flake requests the execution of a git command in the prompt.
-    (Some commands of it will not work in dirty status.)
-  - You are not required to generate a commit message unless the
-    user directly requests it.
-  - When requested to think about git commit messages, if the
-    current staged content contains multiple contexts, please also
-    suggest how to split them.
-    - However, if there are both staged and unstaged changes
-      within the same file, there is no need to split them.
+- Respond in the same language as the user prompt.
+- Comments/docs must remain in English.
+- If a change affects users, grow `README.md` and `AGENTS.md` accordingly.
+- Prefer keeping `tests/` untouched unless expanding the API that requires new tests there.
+- Avoid running `git` commands unless the user or the flake requires it.
+- Commit instructions (gitflow/gitmoji) apply only when explicitly committing; you are not required to commit unless asked.
 
-### Testing and Linting
+## Additional Context
 
-- **Test**
-  - `nix flake check`: Test everything
-    - format
-    - lint
+- `justfile` is the primary shorthand for repeated Cargo/Nix commands, so check there before inventing new scripts.
+- `flake.nix` uses Crane to manage `cargo` builds, Clippy/Docs/Nextest checks, and the dev shell; aligning with that output keeps CI consistent.
+- Dev shell includes `just`, `markdownlint-cli2`, `nixpkgs-fmt`, `taplo`, so rely on those binaries rather than installing new ones globally.
 
-#### Runtime Arguments Rules
-
-- For test run, use:  
-  `/long/file/path/to/longlongfile`
-
-## Commit Rule
-
-- This project uses gitflow.
-- This project uses gitmoji.
-- Commit message must be in English.
-- Commit title format: `<type>: <emoji>(<context>) <body>`
-  (e.g., 'refactor: :recycle:(backend) split `calc_fraction()` into
-  multiple functions')
-  - Select one of emoji from the list below apppropriate to show
-    context of the commit.
-    - Refer `kind` of emoji.
-  - `<type>`: Commit type (e.g., fix, feat, docs). `type` column in
-    the table.
-    - Must match one of the IDs from the emoji list.
-  - `<emoji>`: The emoji, `emoji` column in the table, written as a
-    string enclosed in double colons (e.g., `:bug:`, `:sparkles:`,
-    `:books:`, `:rocket:`), NOT as a Unicode emoji.
-    - When writing the emoji. always use the double colon notation
-      (e.g., `:sparkles:`), not the Unicode emoji symbol.
-      - For instance, write `:sparkles:` instead of ✨.
-  - `<context>`: The context of the commit, representing an
-    externally visible unit, such as a module or issue number (e.g.,
-    `main`, `reader`, `fix: #1234`, `docs: #1234`).
-    - `(<context>)` is optional, including the parentheses.
-    - Avoid using code-specific units like function names or class
-      names as context.
-    - If the change type is broad or affects multiple areas, omit
-      the context.
-  - `<body>`: The description of commit.
-    (e.g. `add function to calculate the length of meridian line`)
-- Optionally, include a commit body for:
-  - Details on what was changed.
-  - Explanation of why the change was made.
-- If you make commit body, please separate it from the title with line
-  break.
-
-### Conditions of the sentence of commit message
-
-- Use universally understandable abbreviations.
-- Keep titles under 80 characters, ideally under 50 unless necessary.
-- Limit the body to 300 characters (5 lines).
-  - Each line is under 80 characters.
-  - Each paragraph is separated by a blank line.
-  - Without counting the blank lines.
-
-### gitmojis
+## gitmojis
 
 The meaning of row:
 
