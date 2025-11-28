@@ -167,3 +167,4 @@ unused_results = "warn"
 variant-size_differences = "warn"
 
 [dependencies]
+clap = { version = "4.5.53", features = ["derive"] }
