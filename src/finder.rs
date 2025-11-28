@@ -483,5 +483,9 @@ mod tests {
             AbbrevFinder::find(&["dcba", "dc", "db", "ca"]),
             vec!["da", "", "", ""],
         );
+        assert_eq!(
+            AbbrevFinder::find(&["star", "stale", "stir", "tar", "spark"]),
+            vec!["star", "l", "i", "", "p"],
+        );
     }
 }
