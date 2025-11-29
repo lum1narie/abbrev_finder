@@ -1,5 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AbbrevFinder {
     words: Vec<String>,
 
@@ -26,7 +27,7 @@ pub(crate) struct AbbrevFinder {
     position_maps: Vec<Vec<HashMap<char, usize>>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum PositionState {
     /// No attempt has been made to match this word yet for the current key.
     Unexplored,
@@ -37,6 +38,7 @@ enum PositionState {
     Exhausted,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BFSState {
     /// The current key (subsequence) built so far.
     key: String,
@@ -236,8 +238,6 @@ impl AbbrevFinder {
     }
 
     /// Collects all characters that can extend the current BFS state.
-    /// Candidates are ordered by the earliest occurrence across words, with a secondary
-    /// tie-break on the character value.
     ///
     /// Arguments:
     ///
@@ -245,9 +245,9 @@ impl AbbrevFinder {
     ///
     /// Returns:
     ///
-    /// - [`Vec<char>`]: Sorted characters that can be used for the next BFS step.
+    /// - [`Vec<char>`]: Characters that can be used for the next BFS step.
     fn next_chars(&self, positions: &[PositionState]) -> Vec<char> {
-        let mut candidates: HashMap<char, usize> = HashMap::new();
+        let mut candidates: HashSet<char> = HashSet::new();
         for (index, position) in positions.iter().enumerate() {
             let search_start = match position {
                 PositionState::Matched(pos) => pos + 1,
@@ -257,21 +257,144 @@ impl AbbrevFinder {
             if search_start >= self.position_maps[index].len() {
                 continue;
             }
-            for (&ch, &match_pos) in self.position_maps[index][search_start].iter() {
-                // avoid unused-results warning by manipulating the entry explicitly
-                let entry = candidates.entry(ch).or_insert(match_pos);
-                if *entry > match_pos {
-                    *entry = match_pos;
-                }
+            // insert each character seen at or after search_start into the set
+            for (&ch, _) in self.position_maps[index][search_start].iter() {
+                let _ = candidates.insert(ch);
             }
         }
-        let mut ordered: Vec<(usize, char)> = candidates
-            .into_iter()
-            .map(|(ch, match_pos)| (match_pos, ch))
+        candidates.into_iter().collect()
+    }
+
+    /// Helper: attempt to record a unique match from `state` into `results`.
+    ///
+    /// If the function detects that `state` uniquely matches a single word, it may
+    /// update the corresponding entry in `results` for that word. The update
+    /// follows these rules:
+    /// - If `results[idx]` is `None`, the function stores `state.key`.
+    /// - If `results[idx]` is `Some(existing)` and `state.key` is strictly shorter
+    ///   than `existing`, the function replaces `existing` with `state.key`.
+    /// - If `results[idx]` is `Some(existing)` and `state.key.len() == existing.len()`,
+    ///   the function computes occurrence vectors for both keys via
+    ///   [`self::occurrence_vector_for()`] and replaces `existing` only if the new
+    ///   occurrence vector is lexicographically smaller.
+    ///
+    /// Arguments:
+    ///
+    /// - `state`: The BFSState that may uniquely identify a word.
+    /// - `results`: Mutable reference to the per-word optional recorded keys.
+    ///
+    /// Returns:
+    ///
+    /// - [`bool`]: `true` if the function observed the state as a unique match.
+    ///   The caller uses this to decide not to expand that state further.
+    ///   The function will also return `true` if it updated `results`.
+    fn record_if_unique_match(&self, state: &BFSState, results: &mut Vec<Option<String>>) -> bool {
+        if !self.is_unique_match(&state.positions) {
+            return false;
+        }
+
+        if let Some((idx, _)) = state
+            .positions
+            .iter()
+            .enumerate()
+            .find(|(_, pos)| matches!(pos, PositionState::Matched(_)))
+        {
+            let new_key = state.key.clone();
+            let replace = match &results[idx] {
+                Some(existing) => {
+                    if new_key.len() < existing.len() {
+                        true
+                    } else if new_key.len() > existing.len() {
+                        false
+                    } else {
+                        // same length -> compare occurrence vectors
+                        let new_vec = self.occurrence_vector_for(idx, &new_key);
+                        let existing_vec = self.occurrence_vector_for(idx, existing);
+                        new_vec < existing_vec
+                    }
+                }
+                None => true,
+            };
+
+            if replace {
+                results[idx] = Some(new_key);
+            }
+        }
+        true
+    }
+
+    /// Helper: push child BFS states (one per next character) into `queue`.
+    ///
+    /// Arguments:
+    ///
+    /// - `state`: Current BFS state to expand.
+    /// - `queue`: Mutable BFS queue to push children into.
+    ///
+    /// Behavior:
+    ///
+    /// - Queries `next_chars` to obtain candidate characters.
+    fn push_children(&self, state: &BFSState, queue: &mut VecDeque<BFSState>) {
+        let chars = self.next_chars(&state.positions);
+        for ch in chars {
+            let next_state = self.extend_state_with_char(state, ch);
+            queue.push_back(next_state);
+        }
+    }
+
+    /// Handle a single BFS state popped from the queue.
+    ///
+    /// This function encapsulates the logic that was previously inlined inside
+    /// `find`'s BFS loop. Given ownership of `state`, it will:
+    ///
+    /// - If `state` uniquely matches exactly one word, record the key into
+    ///   `results` (using the existing tie-breaking rules) and not expand it.
+    /// - Otherwise, attempt to prune the state when its key is strictly longer
+    ///   than all already-recorded keys for the words it currently matches.
+    /// - If the state is not pruned, expand it by pushing ordered children into `queue`.
+    ///
+    /// Arguments:
+    ///
+    /// - `state`: The BFSState that was popped from the BFS queue.
+    /// - `results`: Mutable per-word optional recorded keys; may be updated.
+    /// - `queue`: The BFS queue to push children into when expanding the state.
+    fn handle_state(
+        &self,
+        state: BFSState,
+        results: &mut Vec<Option<String>>,
+        queue: &mut VecDeque<BFSState>,
+    ) {
+        // If the state uniquely matches exactly one word, record it and skip expansion.
+        if self.record_if_unique_match(&state, results) {
+            return;
+        }
+
+        // Prune states whose key is strictly longer than all recorded results for its matches.
+        // Do not prune if any matched word lacks a recorded result or has equal length.
+        let key_len = state.key.len();
+        let matched_indices: Vec<usize> = state
+            .positions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| match p {
+                PositionState::Matched(_) => Some(i),
+                _ => None,
+            })
             .collect();
-        // sort by match position first, then by character to have a stable canonical order
-        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        ordered.into_iter().map(|(_, ch)| ch).collect()
+
+        let can_prune = !matched_indices.is_empty()
+            && matched_indices.iter().all(|&i| {
+                results[i]
+                    .as_ref()
+                    .map_or(false, |existing| existing.len() < key_len)
+            });
+
+        if can_prune {
+            // Skip expanding this state; move to next BFS candidate.
+            return;
+        }
+
+        // Otherwise expand children in a deterministic, position-preference order.
+        self.push_children(&state, queue);
     }
 
     /// Finds the minimal unique abbreviation for each word in `words`.
@@ -294,11 +417,11 @@ impl AbbrevFinder {
     ///
     /// Arguments:
     ///
-    /// - `words`: Words to abbreviate.
+    /// - TODO:
     ///
     /// Returns:
     ///
-    /// - [`Vec<String>`]: The abbreviations aligned with `words`.
+    /// - TOOD:
     pub(crate) fn find(words: &[&str]) -> Vec<String> {
         if words.is_empty() {
             return Vec::new();
@@ -306,58 +429,13 @@ impl AbbrevFinder {
         let finder = Self::new(words);
 
         let mut results: Vec<Option<String>> = vec![None; finder.words.len()];
-        let mut remaining = finder.words.len();
 
         let mut queue: VecDeque<BFSState> = VecDeque::new();
         queue.push_back(finder.build_initial_state());
 
         while let Some(state) = queue.pop_front() {
-            // If the state uniquely matches exactly one word, record it if not already recorded.
-            if finder.is_unique_match(&state.positions) {
-                if let Some((idx, _)) = state
-                    .positions
-                    .iter()
-                    .enumerate()
-                    .find(|(_, pos)| matches!(pos, PositionState::Matched(_)))
-                {
-                    let new_key = state.key.clone();
-                    let replace = if let Some(existing) = &results[idx] {
-                        // Prefer shorter key; if equal length then prefer lexicographically
-                        // smaller occurrence vector as described in the spec.
-                        if new_key.len() < existing.len() {
-                            true
-                        } else if new_key.len() > existing.len() {
-                            false
-                        } else {
-                            // same length -> compare occurrence vectors
-                            let new_vec = finder.occurrence_vector_for(idx, &new_key);
-                            let existing_vec = finder.occurrence_vector_for(idx, existing);
-                            new_vec < existing_vec
-                        }
-                    } else {
-                        true
-                    };
-
-                    if replace {
-                        // If this is the first time recording this word, decrement remaining.
-                        if results[idx].is_none() {
-                            remaining -= 1;
-                        }
-                        results[idx] = Some(new_key);
-                        if remaining == 0 {
-                            break;
-                        }
-                    }
-                }
-                // Don't expand states that already uniquely identify a word.
-                continue;
-            }
-
-            // Expand by all possible next characters in the canonical order.
-            for ch in finder.next_chars(&state.positions) {
-                let next_state = finder.extend_state_with_char(&state, ch);
-                queue.push_back(next_state);
-            }
+            // Delegate handling of the popped BFS state to a helper method.
+            finder.handle_state(state, &mut results, &mut queue);
         }
 
         // Fallback: for any word not found (shouldn't happen for tests), use empty string.
@@ -396,14 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn test_new_initializes_internal_structures() {
-        let finder = AbbrevFinder::new(&["fire", "earth"]);
-        assert_eq!(finder.words, vec!["fire".to_string(), "earth".to_string()]);
-        assert_eq!(finder.position_maps.len(), 2);
-    }
-
-    #[test]
-    fn test_build_initial_state_empty_positions() {
+    fn test_build_initial_state() {
         let finder = AbbrevFinder::new(&["_", "_"]);
         let state = finder.build_initial_state();
         assert_eq!(state.key, "");
@@ -416,7 +487,28 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_next_positions_advances_indices() {
+    fn test_new_abbrev_finder() {
+        let finder = AbbrevFinder::new(&["fire", "earth"]);
+        assert_eq!(finder.words, vec!["fire".to_string(), "earth".to_string()]);
+        assert_eq!(finder.position_maps.len(), 2);
+    }
+
+    #[test]
+    fn test_extend_state_with_char() {
+        let finder = AbbrevFinder::new(&["fire", "earth"]);
+        let initial = finder.build_initial_state();
+        let f_state = finder.extend_state_with_char(&initial, 'f');
+        assert_eq!(f_state.key, "f");
+        assert_eq!(f_state.positions[0], PositionState::Matched(0));
+        assert_eq!(f_state.positions[1], PositionState::Exhausted);
+        let fz_state = finder.extend_state_with_char(&f_state, 'z');
+        assert_eq!(fz_state.key, "fz");
+        assert_eq!(fz_state.positions[0], PositionState::Exhausted);
+        assert_eq!(fz_state.positions[1], PositionState::Exhausted);
+    }
+
+    #[test]
+    fn test_compute_next_positions() {
         let finder = AbbrevFinder::new(&["fire", "rare"]);
         let positions = vec![PositionState::Unexplored, PositionState::Unexplored];
         let next = finder.compute_next_positions(&positions, 'r');
@@ -439,27 +531,13 @@ mod tests {
     }
 
     #[test]
-    fn test_is_unique_match_logic() {
+    fn test_is_unique_match() {
         let finder = AbbrevFinder::new(&["_", "_"]);
         assert!(finder.is_unique_match(&[PositionState::Matched(0), PositionState::Exhausted]));
         assert!(finder.is_unique_match(&[PositionState::Unexplored, PositionState::Matched(0)]));
         assert!(!finder.is_unique_match(&[PositionState::Unexplored, PositionState::Exhausted]));
         assert!(!finder.is_unique_match(&[PositionState::Matched(0), PositionState::Matched(1)]));
         assert!(!finder.is_unique_match(&[PositionState::Exhausted, PositionState::Exhausted]));
-    }
-
-    #[test]
-    fn test_extend_state_with_char_returns_expected_state() {
-        let finder = AbbrevFinder::new(&["fire", "earth"]);
-        let initial = finder.build_initial_state();
-        let f_state = finder.extend_state_with_char(&initial, 'f');
-        assert_eq!(f_state.key, "f");
-        assert_eq!(f_state.positions[0], PositionState::Matched(0));
-        assert_eq!(f_state.positions[1], PositionState::Exhausted);
-        let fz_state = finder.extend_state_with_char(&f_state, 'z');
-        assert_eq!(fz_state.key, "fz");
-        assert_eq!(fz_state.positions[0], PositionState::Exhausted);
-        assert_eq!(fz_state.positions[1], PositionState::Exhausted);
     }
 
     #[test]
@@ -471,6 +549,93 @@ mod tests {
         assert_eq!(finder.occurrence_vector_for(0, "az"), Vec::<usize>::new());
         assert_eq!(finder.occurrence_vector_for(0, ""), Vec::<usize>::new());
     }
+
+    #[test]
+    fn test_next_chars() {
+        let finder = AbbrevFinder::new(&["abca", "bcab"]);
+        let positions = vec![PositionState::Unexplored, PositionState::Unexplored];
+        let chars = finder.next_chars(&positions);
+        assert_eq!(chars.len(), 3);
+        assert!(chars.contains(&'a'));
+        assert!(chars.contains(&'b'));
+        assert!(chars.contains(&'c'));
+
+        let state_after_c = finder.compute_next_positions(&positions, 'c');
+        let chars_after_c = finder.next_chars(&state_after_c);
+        assert_eq!(chars_after_c.len(), 2);
+        assert!(chars_after_c.contains(&'a'));
+        assert!(chars_after_c.contains(&'b'));
+    }
+
+    #[test]
+    fn test_record_if_unique_match() {
+        let finder = AbbrevFinder::new(&["abaa", "abcd"]);
+        let initial_state = finder.build_initial_state();
+        let mut bfs_state = initial_state.clone();
+        let mut results = vec![None; 2];
+        assert_eq!(
+            finder.record_if_unique_match(&mut bfs_state, &mut results),
+            false
+        );
+        assert_eq!(bfs_state, initial_state);
+        assert_eq!(results, [None, None]);
+
+        let mut c_state = finder.extend_state_with_char(&bfs_state, 'c');
+        assert_eq!(
+            finder.record_if_unique_match(&mut c_state, &mut results),
+            true
+        );
+        assert_eq!(
+            c_state,
+            BFSState {
+                key: "c".to_string(),
+                positions: vec![PositionState::Exhausted, PositionState::Matched(2)]
+            }
+        );
+        assert_eq!(results, vec![None, Some("c".to_string())]);
+    }
+
+    #[test]
+    fn test_push_children() {
+        let finder = AbbrevFinder::new(&["abca", "aba"]);
+
+        let mut queue = VecDeque::<BFSState>::new();
+        let a_state = BFSState {
+            key: "a".to_string(),
+            positions: vec![PositionState::Matched(0), PositionState::Matched(0)],
+        };
+        let b_state = BFSState {
+            key: "b".to_string(),
+            positions: vec![PositionState::Matched(1), PositionState::Matched(1)],
+        };
+        let c_state = BFSState {
+            key: "c".to_string(),
+            positions: vec![PositionState::Matched(2), PositionState::Exhausted],
+        };
+        finder.push_children(&finder.build_initial_state(), &mut queue);
+        assert_eq!(queue.len(), 3);
+        assert!(queue.contains(&a_state));
+        assert!(queue.contains(&b_state));
+        assert!(queue.contains(&c_state));
+
+        queue = VecDeque::from([a_state.clone()]);
+        finder.push_children(&c_state, &mut queue);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(&queue[0], &a_state);
+        assert_eq!(
+            &queue[1],
+            &BFSState {
+                key: "ca".to_string(),
+                positions: vec![PositionState::Matched(3), PositionState::Exhausted]
+            }
+        );
+    }
+
+    // TODO: make test
+    // #[test]
+    // fn test_handle_state() {
+    //     todo!()
+    // }
 
     #[test]
     fn test_abbrev_finder() {
