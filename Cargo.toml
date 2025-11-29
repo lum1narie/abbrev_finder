@@ -168,3 +168,5 @@ variant-size_differences = "warn"
 
 [dependencies]
 clap = { version = "4.5.53", features = ["derive"] }
+rayon = "1.11.0"
+smallvec = "1.15.1"

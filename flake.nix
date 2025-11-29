@@ -98,6 +98,7 @@
             markdownlint-cli2
             nixpkgs-fmt
             taplo
+            linuxKernel.packages.linux_6_6.perf
           ];
         };
 
