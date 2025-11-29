@@ -631,11 +631,43 @@ mod tests {
         );
     }
 
-    // TODO: make test
-    // #[test]
-    // fn test_handle_state() {
-    //     todo!()
-    // }
+    #[test]
+    fn test_handle_state() {
+        // Case 1: unique match is recorded and no children are pushed.
+        let finder = AbbrevFinder::new(&["ab", "cd"]);
+        // Build a state corresponding to the key "a" which matches only the first word.
+        let initial = finder.build_initial_state();
+        let a_state = finder.extend_state_with_char(&initial, 'a');
+        let mut results = vec![None; 2];
+        let mut queue = VecDeque::new();
+        finder.handle_state(a_state, &mut results, &mut queue);
+        assert_eq!(results[0], Some("a".to_string()));
+        assert_eq!(results[1], None);
+        // queue should remain empty because unique match is not expanded
+        assert!(queue.is_empty());
+
+        // Case 2: a non-unique state is pruned when all matched words already have strictly
+        // shorter recorded results.
+        let finder2 = AbbrevFinder::new(&["abc", "abd"]);
+        let mut results2 = vec![None; 2];
+        // Pre-populate results with short wins for both words ("a")
+        results2[0] = Some("c".to_string());
+        results2[1] = Some("d".to_string());
+
+        // Create a state "ab" which matches both words but is strictly longer than existing "a"
+        let initial2 = finder2.build_initial_state();
+        let ab_state = finder2.extend_state_with_char(&initial2, 'a');
+        let ab_state = finder2.extend_state_with_char(&ab_state, 'b');
+
+        let mut queue2 = VecDeque::new();
+        finder2.handle_state(ab_state, &mut results2, &mut queue2);
+
+        // Since both matched words already have strictly shorter results, the state should be pruned.
+        assert!(queue2.is_empty());
+        // Results should be unchanged.
+        assert_eq!(results2[0], Some("c".to_string()));
+        assert_eq!(results2[1], Some("d".to_string()));
+    }
 
     #[test]
     fn test_abbrev_finder() {
