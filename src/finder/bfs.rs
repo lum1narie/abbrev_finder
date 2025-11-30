@@ -1,10 +1,10 @@
+use crate::finder::indexes::{build_position_chars_from_maps, build_position_maps};
+use crate::finder::types::{BFSState, PerStateVec, PositionState};
 use rayon::prelude::*;
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 
-type PerState = (Vec<(usize, String)>, Vec<BFSState>);
-type PerStateVec = Vec<PerState>;
-
+/// The main `AbbrevFinder`: owns words and precomputed lookup tables, coordinates BFS.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AbbrevFinder {
     /// The input words to abbreviate, owned as Strings in the original input order.
@@ -28,78 +28,7 @@ pub struct AbbrevFinder {
     subsequence_indices: Vec<usize>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum PositionState {
-    /// No attempt has been made to match this word yet for the current key.
-    Unexplored,
-    /// The word has a match and the usize is the index of the last matched character.
-    Matched(usize),
-    /// The word was considered but no match could be found for the current key;
-    /// it will not match for further extensions of the same key.
-    Exhausted,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct BFSState {
-    /// The current key (subsequence) built so far.
-    key: String,
-    /// Per-word detailed position state.
-    positions: Vec<PositionState>,
-    /// Number of words currently Matched(_) in this state (kept for O(1) checks).
-    matched_count: usize,
-}
-
 impl AbbrevFinder {
-    /// Build per-word maps: `maps[i][pos][c]` = first index >= pos of `c` in word i.
-    ///
-    /// Arguments:
-    ///
-    /// - [`words`]: slice of input word strings to index.
-    ///
-    /// Returns:
-    ///
-    /// - [`Vec<Vec<HashMap<char, usize>>>`]: per-word position maps as described above.
-    fn build_position_maps(words: &[&str]) -> Vec<Vec<HashMap<char, usize>>> {
-        let mut tables = Vec::with_capacity(words.len());
-        for word in words {
-            let chars: Vec<char> = word.chars().collect();
-            let mut table = Vec::with_capacity(chars.len() + 1);
-            let mut next = HashMap::new();
-            table.push(HashMap::new());
-            for idx in (0..chars.len()).rev() {
-                let _ = next.insert(chars[idx], idx);
-                table.push(next.clone());
-            }
-            table.reverse();
-            tables.push(table);
-        }
-        tables
-    }
-
-    /// Build per-position sorted distinct-char lists for each word to iterate deterministically.
-    ///
-    /// Arguments:
-    ///
-    /// - [`maps`]: per-word position maps produced by `build_position_maps`.
-    ///
-    /// Returns:
-    ///
-    /// - [`Vec<Vec<Vec<char>>>`]: per-word per-position sorted distinct character lists.
-    fn build_position_chars_from_maps(maps: &[Vec<HashMap<char, usize>>]) -> Vec<Vec<Vec<char>>> {
-        let mut tables: Vec<Vec<Vec<char>>> = Vec::with_capacity(maps.len());
-        for per_word_maps in maps {
-            let mut table: Vec<Vec<char>> = Vec::with_capacity(per_word_maps.len());
-            // For each position map, collect its keys, sort for determinism.
-            for map in per_word_maps {
-                let mut v: Vec<char> = map.keys().copied().collect();
-                v.sort_unstable();
-                table.push(v);
-            }
-            tables.push(table);
-        }
-        tables
-    }
-
     /// Create the initial BFS state: empty key, all Unexplored.
     ///
     /// Returns:
@@ -138,7 +67,7 @@ impl AbbrevFinder {
         res
     }
 
-    /// Construct AbbrevFinder with cloned words and precomputed maps.
+    /// Construct `AbbrevFinder` with cloned words and precomputed maps.
     ///
     /// Arguments:
     ///
@@ -146,11 +75,11 @@ impl AbbrevFinder {
     ///
     /// Returns:
     ///
-    /// - [`Self`]: initialized AbbrevFinder with precomputed lookup tables.
-    fn new(words: &[&str]) -> Self {
+    /// - [`Self`]: initialized `AbbrevFinder` with precomputed lookup tables.
+    pub(crate) fn new(words: &[&str]) -> Self {
         let cloned: Vec<String> = words.iter().map(|word| (*word).to_string()).collect();
-        let position_maps = Self::build_position_maps(words);
-        let position_chars = Self::build_position_chars_from_maps(&position_maps);
+        let position_maps = build_position_maps(words);
+        let position_chars = build_position_chars_from_maps(&position_maps);
         let mut result = Self {
             words: cloned,
             position_maps,
@@ -161,11 +90,11 @@ impl AbbrevFinder {
         result
     }
 
-    /// Extend `current` by appending `next_char`, returning the new BFSState.
+    /// Extend `current` by appending `next_char`, returning the new `BFSState`.
     ///
     /// Arguments:
     ///
-    /// - [`current`]: reference to the BFSState to extend.
+    /// - [`current`]: reference to the `BFSState` to extend.
     /// - [`next_char`]: character to append to the state's key.
     ///
     /// Returns:
@@ -191,7 +120,7 @@ impl AbbrevFinder {
     ///
     /// Arguments:
     ///
-    /// - [`current_positions`]: slice of per-word PositionState for the current key.
+    /// - [`current_positions`]: slice of per-word `PositionState` for the current key.
     /// - [`next_char`]: character to search for in each word.
     ///
     /// Returns:
@@ -258,7 +187,7 @@ impl AbbrevFinder {
     ///
     /// Arguments:
     ///
-    /// - [`state`]: BFSState to test for uniqueness.
+    /// - [`state`]: `BFSState` to test for uniqueness.
     ///
     /// Returns:
     ///
@@ -303,7 +232,7 @@ impl AbbrevFinder {
     ///
     /// Arguments:
     ///
-    /// - [`positions`]: current per-word PositionState slice.
+    /// - [`positions`]: current per-word `PositionState` slice.
     ///
     /// Returns:
     ///
@@ -344,11 +273,11 @@ impl AbbrevFinder {
         candidates.into_iter().collect()
     }
 
-    /// Per-state parallel work: produce unique candidates and children for each BFSState.
+    /// Per-state parallel work: produce unique candidates and children for each `BFSState`.
     ///
     /// Arguments:
     ///
-    /// - [`cur_level`]: slice of BFSState entries at the current BFS level.
+    /// - [`cur_level`]: slice of `BFSState` entries at the current BFS level.
     ///
     /// Returns:
     ///
@@ -584,6 +513,23 @@ impl AbbrevFinder {
         }
 
         results.into_iter().map(Option::unwrap_or_default).collect()
+    }
+}
+
+// Re-export small helper functions used by tests in the original file.
+impl AbbrevFinder {
+    /// Build per-word maps: delegates to indexes module.
+    #[allow(dead_code)]
+    pub(crate) fn build_position_maps(words: &[&str]) -> Vec<Vec<HashMap<char, usize>>> {
+        build_position_maps(words)
+    }
+
+    /// Build per-position sorted distinct-char lists for each word to iterate deterministically.
+    #[allow(dead_code)]
+    pub(crate) fn build_position_chars_from_maps(
+        maps: &[Vec<HashMap<char, usize>>],
+    ) -> Vec<Vec<Vec<char>>> {
+        build_position_chars_from_maps(maps)
     }
 }
 

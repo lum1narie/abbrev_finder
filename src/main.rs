@@ -44,13 +44,23 @@ fn main() {
         // Legacy behavior: single line, space-separated, map empty to NOT_FOUND.
         let out: Vec<String> = abbrevs
             .into_iter()
-            .map(|s| if s.is_empty() { NOT_FOUND.to_string() } else { s })
+            .map(|s| {
+                if s.is_empty() {
+                    NOT_FOUND.to_string()
+                } else {
+                    s
+                }
+            })
             .collect();
         println!("{}", out.join(" "));
     } else {
         // Default behavior: one line per word "word: abbrev"
         for (word, abbrev) in words_ref.iter().zip(abbrevs.into_iter()) {
-            let display = if abbrev.is_empty() { NOT_FOUND } else { &abbrev };
+            let display = if abbrev.is_empty() {
+                NOT_FOUND
+            } else {
+                &abbrev
+            };
             println!("{word}: {display}");
         }
     }
