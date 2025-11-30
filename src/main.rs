@@ -1,10 +1,11 @@
-/// CLI for computing minimal unique abbreviations for a list of words.
-///
-/// Accepts positional words and prints either:
-/// - one line per word "word: abbrev" (default), or
-/// - a single raw space-separated line when `--raw` is used.
-///
-/// Empty abbreviations are displayed as `_`.
+//! CLI for computing minimal unique abbreviations for a list of words.
+//!
+//! Accepts positional words and prints either:
+//! - one line per word "word: abbrev" (default), or
+//! - a single raw space-separated line when `--raw` is used.
+//!
+//! Empty abbreviations are displayed as `_`.
+
 mod finder;
 
 use clap::Parser;

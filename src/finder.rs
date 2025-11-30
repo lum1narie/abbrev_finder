@@ -11,45 +11,20 @@ pub struct AbbrevFinder {
     /// Each entry corresponds to the same index used across lookup tables.
     words: Vec<String>,
 
-    /// Precomputed lookup tables for each word.
+    /// Per-word position -> (char -> first index >= position).
     ///
-    /// Structure:
-    ///
-    /// - `position_maps[i]` corresponds to the i-th word in `words`.
-    /// - `position_maps[i][pos]` is a `HashMap<char, usize>` mapping a character `c`
-    ///   to the first index at or after `pos` where `c` appears in `words[i]`.
-    /// - Each per-word vector has `words[i].len() + 1` entries; the final map (at
-    ///   index `words[i].len()`) is empty and indicates there are no further
-    ///   characters to match.
-    ///
-    /// Example: for the word "abca" (`len = 4`), `position_maps[i]` has 5 maps:
-    /// - index 0: maps characters to their first occurrence at or after 0
-    /// - index 1: maps characters to their first occurrence at or after 1
-    /// - index 2: ...
-    /// - index 4: empty map (no positions >= 4)
-    ///
-    /// These tables let the algorithm quickly determine, given a current match
-    /// position `pos`, where the next character can be found without scanning
-    /// the word string repeatedly.
+    /// - `position_maps[i][pos][c]` = first index in `words[i]` at or after `pos`
+    ///   where `c` appears. Each word provides `len()+1` maps; the final map is empty.
+    /// - Index positions in these vectors correspond to match search starts and must be preserved.
     position_maps: Vec<Vec<HashMap<char, usize>>>,
 
-    /// Per-position cached unique character lists.
+    /// Per-position cached distinct characters.
     ///
-    /// - `position_chars[i][pos]` is a Vec<char> of the distinct characters that
-    ///   appear at or after `pos` in `words[i]`. This is computed once at
-    ///   construction time to avoid iterating `HashMap` keys repeatedly during BFS.
-    /// - Each per-word vector has `words[i].len() + 1` entries; the final entry
-    ///   is empty.
-    ///
-    /// Having this cache lets `next_chars` iterate precomputed small vectors
-    /// rather than traversing and cloning `HashMap` keys repeatedly.
+    /// - `position_chars[i][pos]` lists distinct chars present at or after `pos` in `words[i]`.
+    /// - Same length convention as `position_maps` (len()+1), final entry empty.
     position_chars: Vec<Vec<Vec<char>>>,
 
-    /// Precomputed indices of words that are a subsequence of some other word.
-    ///
-    /// This is computed once in `new()` because the result is deterministic and
-    /// does not change for the lifetime of the finder. It mirrors what the old
-    /// `find_subsequence` computed on demand.
+    /// Indices of words that are subsequences of another word (computed at construction).
     subsequence_indices: Vec<usize>,
 }
 
@@ -70,24 +45,20 @@ struct BFSState {
     key: String,
     /// Per-word detailed position state.
     positions: Vec<PositionState>,
-    /// Number of words currently in Matched(_) state for this `BFSState`.
-    /// Maintained to allow O(1) checks for uniqueness instead of scanning
-    /// `positions` repeatedly.
+    /// Number of words currently Matched(_) in this state (kept for O(1) checks).
     matched_count: usize,
 }
 
 impl AbbrevFinder {
-    /// Builds lookup tables for all words to find next character spots.
+    /// Build per-word maps: `maps[i][pos][c]` = first index >= pos of `c` in word i.
     ///
     /// Arguments:
     ///
-    /// - `words`: The words that require indexing.
+    /// - [`words`]: slice of input word strings to index.
     ///
     /// Returns:
     ///
-    /// - [`Vec<Vec<HashMap<char, usize>>>`]: `result[i][pos][c]` gives the first index
-    ///   at or after `pos` where `c` appears in `words[i]`. Each word contributes
-    ///   `words[i].len() + 1` entries and the final map is empty.
+    /// - [`Vec<Vec<HashMap<char, usize>>>`]: per-word position maps as described above.
     fn build_position_maps(words: &[&str]) -> Vec<Vec<HashMap<char, usize>>> {
         let mut tables = Vec::with_capacity(words.len());
         for word in words {
@@ -105,11 +76,15 @@ impl AbbrevFinder {
         tables
     }
 
-    /// Build per-position unique character vectors to accelerate `next_chars`.
+    /// Build per-position sorted distinct-char lists for each word to iterate deterministically.
     ///
-    /// For each word and for each position `pos` this creates a Vec<char> of the
-    /// distinct characters that appear at or after `pos`. The vectors are kept
-    /// in stable (sorted) order to make iteration deterministic.
+    /// Arguments:
+    ///
+    /// - [`maps`]: per-word position maps produced by `build_position_maps`.
+    ///
+    /// Returns:
+    ///
+    /// - [`Vec<Vec<Vec<char>>>`]: per-word per-position sorted distinct character lists.
     fn build_position_chars_from_maps(maps: &[Vec<HashMap<char, usize>>]) -> Vec<Vec<Vec<char>>> {
         let mut tables: Vec<Vec<Vec<char>>> = Vec::with_capacity(maps.len());
         for per_word_maps in maps {
@@ -125,11 +100,11 @@ impl AbbrevFinder {
         tables
     }
 
-    /// Constructs the BFS seed state with an empty key and all words unexplored.
+    /// Create the initial BFS state: empty key, all Unexplored.
     ///
     /// Returns:
     ///
-    /// - [`BFSState`]: A state where every word is `PositionState::Unexplored` and the key is empty.
+    /// - [`BFSState`]: seed state with empty key and all words Unexplored.
     fn build_initial_state(&self) -> BFSState {
         let positions = vec![PositionState::Unexplored; self.words.len()];
         BFSState {
@@ -139,13 +114,11 @@ impl AbbrevFinder {
         }
     }
 
-    /// Find indices of words that are a subsequence of at least one other word
-    /// in the collection. This uses only the precomputed `position_maps` via
-    /// `occurrence_vector_for` and does not inspect raw word strings.
+    /// Return indices of words that are a subsequence of some other word.
     ///
     /// Returns:
-    /// - [`Vec<usize>`]: indices i such that there exists j != i where
-    ///   words[i] is a subsequence of words[j].
+    ///
+    /// - [`Vec<usize>`]: indices i such that `words[i]` is a subsequence of another word.
     fn init_find_subsequence(&self) -> Vec<usize> {
         let mut res: Vec<usize> = Vec::new();
         let n = self.words.len();
@@ -165,11 +138,15 @@ impl AbbrevFinder {
         res
     }
 
-    /// Creates an `AbbrevFinder` backed by cloned words and their lookup maps.
+    /// Construct AbbrevFinder with cloned words and precomputed maps.
     ///
     /// Arguments:
     ///
-    /// - `words`: The words that should be abbreviated.
+    /// - [`words`]: slice of input words to manage.
+    ///
+    /// Returns:
+    ///
+    /// - [`Self`]: initialized AbbrevFinder with precomputed lookup tables.
     fn new(words: &[&str]) -> Self {
         let cloned: Vec<String> = words.iter().map(|word| (*word).to_string()).collect();
         let position_maps = Self::build_position_maps(words);
@@ -184,16 +161,16 @@ impl AbbrevFinder {
         result
     }
 
-    /// Returns the next BFS state when extending `current` with `next_char`.
+    /// Extend `current` by appending `next_char`, returning the new BFSState.
     ///
     /// Arguments:
     ///
-    /// - `current`: State describing the current subsequence and matches.
-    /// - `next_char`: Candidate character to append.
+    /// - [`current`]: reference to the BFSState to extend.
+    /// - [`next_char`]: character to append to the state's key.
     ///
     /// Returns:
     ///
-    /// - [`BFSState`]: A new state covering the extended subsequence.
+    /// - [`BFSState`]: new state after extension.
     fn extend_state_with_char(&self, current: &BFSState, next_char: char) -> BFSState {
         let (next_positions, matched_count) =
             self.compute_next_positions(&current.positions, next_char);
@@ -210,16 +187,16 @@ impl AbbrevFinder {
         }
     }
 
-    /// Computes the positions of `next_char` for every word given the current match positions.
+    /// Given current per-word positions, compute new positions after searching `next_char`.
     ///
     /// Arguments:
     ///
-    /// - `current_positions`: Slice of `PositionState` tracking the matching state per word.
-    /// - `next_char`: The new character to search for.
+    /// - [`current_positions`]: slice of per-word PositionState for the current key.
+    /// - [`next_char`]: character to search for in each word.
     ///
     /// Returns:
     ///
-    /// - [`Vec<PositionState>`]: Updated per-word states (`Matched(new_idx)` if found, otherwise `Exhausted`).
+    /// - [`(Vec<PositionState>, usize)`]: updated per-word positions and matched count.
     fn compute_next_positions(
         &self,
         current_positions: &[PositionState],
@@ -277,36 +254,30 @@ impl AbbrevFinder {
         (next_positions, matched_count)
     }
 
-    /// Determines whether exactly one word matches the given positions.
+    /// Return true when exactly one word is Matched in `state`.
     ///
     /// Arguments:
     ///
-    /// - `positions`: Current match positions for each word.
+    /// - [`state`]: BFSState to test for uniqueness.
     ///
     /// Returns:
     ///
-    /// - [`bool`]: `true` when a single word is matched, `false` otherwise.
+    /// - [`bool`]: true when exactly one word is Matched.
     const fn is_unique_match(&self, state: &BFSState) -> bool {
         state.matched_count == 1
     }
 
-    /// Reconstructs the occurrence (index) vector for `key` within `word_index`.
-    /// Uses the precomputed `position_maps` to deterministically find the sequence
-    /// of match indices corresponding to the state's canonical matching process.
+    /// Return the occurrence index vector of `key` in `self.words[word_index]`.
+    /// Returns empty vec when `key` does not match.
     ///
     /// Arguments:
     ///
-    /// - `word_index`: Index of the word in `self.words` for which the occurrence
-    ///   vector is desired.
-    /// - `key`: The subsequence (candidate abbreviation) whose matched character
-    ///   positions in the target word should be returned.
+    /// - [`word_index`]: index of the target word in `self.words`.
+    /// - [`key`]: subsequence to locate within the target word.
     ///
     /// Returns:
     ///
-    /// - [`Vec<usize>`]: A vector of indices into `self.words[word_index]` indicating
-    ///   where each character of `key` is matched (in order). If `key` does not
-    ///   match the word (i.e. some character cannot be found following the
-    ///   previous match), an empty vector is returned to signal "no match".
+    /// - [`Vec<usize>`]: match indices for each character in `key`, or empty vec on non-match.
     fn occurrence_vector_for(&self, word_index: usize, key: &str) -> Vec<usize> {
         let mut vec = Vec::new();
         let mut search_start = 0;
@@ -328,28 +299,17 @@ impl AbbrevFinder {
         vec
     }
 
-    /// Collects all characters that can extend the current BFS state.
+    /// Return sorted candidate chars to extend `positions`.
     ///
     /// Arguments:
     ///
-    /// - `positions`: The per-word positions defining the current state.
+    /// - [`positions`]: current per-word PositionState slice.
     ///
     /// Returns:
     ///
-    /// - [`Vec<char>`]: Characters that can be used for the next BFS step.
-    ///
-    /// Implementation note:
-    /// - Use `SmallVec`<[char; 16]> with linear duplicate check to avoid `HashSet`
-    ///   allocations and hashing overhead while remaining Unicode-correct.
+    /// - [`Vec<char>`]: candidate characters that can extend the key.
     fn next_chars(&self, positions: &[PositionState]) -> Vec<char> {
-        // Use precomputed per-position character vectors to avoid iterating
-        // HashMap keys and allocating per-call.
-        //
-        // We keep SmallVec for the final candidate list to prefer stack allocation
-        // for the common small-branch case. Duplicates are avoided by a local
-        // HashSet used only when the candidate count grows beyond the SmallVec
-        // fast path; this keeps the common-case overhead low while remaining
-        // correct for Unicode.
+        // Use per-position char lists and SmallVec fast path.
         let mut candidates: SmallVec<[char; 16]> = SmallVec::new();
         let mut need_set = false;
         let mut seen_set: HashSet<char> = HashSet::new();
@@ -384,45 +344,15 @@ impl AbbrevFinder {
         candidates.into_iter().collect()
     }
 
-    /// TODO: streamline doc below (appended when this function `is_emptychanged` to be parallel)
-    ///
-    /// Finds the minimal unique abbreviation for each word in `words`.
-    ///
-    /// The algorithm returns, for each input word, a shortest subsequence (not
-    /// necessarily contiguous) that uniquely identifies that word among the set.
-    ///
-    /// Important tie-break rule (position-preference):
-    /// - When multiple subsequences of the same length uniquely identify a word,
-    ///   prefer the subsequence whose vector of character-occurrence indices is
-    ///   lexicographically smallest. Concretely, for a subsequence s the
-    ///   occurrence-vector is the list of indices in the original word where each
-    ///   character of s is matched (in increasing order). The vector comparison
-    ///   uses standard lexicographic ordering.
-    ///
-    /// Example: For the word "abcd", consider candidates "bc" and "ad":
-    /// - "bc" -> occurrence vector [1, 2]
-    /// - "ad" -> occurrence vector [0, 3]
-    /// 
-    /// Since [0, 3] < [1, 2] lexicographically, "ad" should be preferred.
+    /// Per-state parallel work: produce unique candidates and children for each BFSState.
     ///
     /// Arguments:
     ///
-    /// - TODO:
+    /// - [`cur_level`]: slice of BFSState entries at the current BFS level.
     ///
     /// Returns:
     ///
-    /// - TODO:
-    ///
-    /// Process a single BFS level in parallel and return the merged next-level states.
-    ///
-    /// This function runs the per-state work in parallel, then sequentially merges
-    /// unique candidates into `results`, deduplicates and prunes children, and
-    /// returns the deterministic next-level vector.
-    /// Parallel per-state processing: produce (uniques, children) for each state.
-    ///
-    /// Returns a Vec where each entry corresponds to a `cur_level` state and contains:
-    /// - Vec<(`word_index`, key)>: unique candidates discovered for that state
-    /// - Vec<BFSState>: children states produced by extending the state
+    /// - [`PerStateVec`]: per-state tuples of (unique candidates, children states).
     fn per_state_work(&self, cur_level: &[BFSState]) -> PerStateVec {
         cur_level
             .par_iter()
@@ -448,17 +378,12 @@ impl AbbrevFinder {
             .collect()
     }
 
-    /// Sequentially merge unique candidates into `results` deterministically.
-    ///
-    /// Applies length and occurrence-vector tie-break rules.
+    /// Merge unique candidates into `results`, applying length and occurrence-vector tie-breaks.
     ///
     /// Arguments:
     ///
-    /// - TODO:
-    ///
-    /// Returns:
-    ///
-    /// - TODO:
+    /// - [`per_state`]: per-state results produced by `per_state_work`.
+    /// - [`results`]: mutable slice of current results to update.
     fn merge_uniques(&self, per_state: &PerStateVec, results: &mut [Option<String>]) {
         for (uniques, _) in per_state {
             for (idx, key) in uniques {
@@ -483,16 +408,15 @@ impl AbbrevFinder {
         }
     }
 
-    /// Collect children from per-state results, deduplicate by (key, positions),
-    /// and return the resulting Vec<BFSState>.
+    /// Collect children from per-state results, deduplicate by (key, positions) and return them.
     ///
     /// Arguments:
     ///
-    /// - TODO:
+    /// - [`per_state`]: per-state tuples produced by `per_state_work`.
     ///
     /// Returns:
     ///
-    /// - TODO:
+    /// - [`Vec<BFSState>`]: deduplicated children states for the next BFS level.
     fn collect_and_dedup_children(&self, per_state: PerStateVec) -> Vec<BFSState> {
         // Collect all children into a single vector.
         let mut next_level: Vec<BFSState> = per_state
@@ -525,15 +449,16 @@ impl AbbrevFinder {
         next_level
     }
 
-    /// Prune children that exclusively match words with strictly shorter recorded results.
+    /// Remove states whose matched words all already have strictly shorter results.
     ///
     /// Arguments:
     ///
-    /// - TODO:
+    /// - [`next_level`]: candidate next-level BFS states.
+    /// - [`results`]: current results used to determine pruning eligibility.
     ///
     /// Returns:
     ///
-    /// - TODO:
+    /// - [`Vec<BFSState>`]: pruned next-level states.
     fn prune_children(
         &self,
         mut next_level: Vec<BFSState>,
@@ -568,15 +493,15 @@ impl AbbrevFinder {
         next_level
     }
 
-    /// Deterministically sort `next_level` states by (key length, key, occurrence vectors, positions).
+    /// Sort `next_level` deterministically by (key length, key, then occurrence vectors / positions).
     ///
     /// Arguments:
     ///
-    /// - TODO:
+    /// - [`next_level`]: candidate next-level BFS states.
     ///
     /// Returns:
     ///
-    /// - TODO:
+    /// - [`Vec<BFSState>`]: deterministically ordered states.
     fn sort_next_level(&self, mut next_level: Vec<BFSState>) -> Vec<BFSState> {
         next_level.sort_by(|a, b| {
             let len_cmp = a.key.len().cmp(&b.key.len());
@@ -612,20 +537,16 @@ impl AbbrevFinder {
         next_level
     }
 
-    /// Process a single BFS level in parallel and return the merged next-level states.
-    ///
-    /// This orchestrates:
-    /// - parallel per-state work,
-    /// - deterministic merging of unique candidates,
-    /// - collection, deduplication, pruning and sorting of children.
+    /// Run one BFS level: parallel work, merge uniques, collect/dedup/prune/sort children.
     ///
     /// Arguments:
     ///
-    /// - TODO:
+    /// - [`cur_level`]: current BFS level states to process.
+    /// - [`results`]: mutable slice of current results to update.
     ///
     /// Returns:
     ///
-    /// - TODO:
+    /// - [`Vec<BFSState>`]: next-level BFS states after processing.
     fn process_level_and_advance(
         &self,
         cur_level: Vec<BFSState>,
@@ -638,19 +559,17 @@ impl AbbrevFinder {
         self.sort_next_level(pruned)
     }
 
-    /// Finds the minimal unique abbreviation for each word in `words`.
+    /// Compute minimal unique subsequence abbreviations for `words`.
     ///
-    /// This function orchestrates a level-synchronous BFS. The per-level heavy
-    /// work is delegated to `process_level_and_advance`, which runs state work
-    /// in parallel and performs deterministic merging/pruning on the main thread.
+    /// Uses level-synchronous BFS until all states are exhausted.
     ///
     /// Arguments:
     ///
-    /// - TODO:
+    /// - [`words`]: slice of input words to abbreviate.
     ///
     /// Returns:
     ///
-    /// - TODO:
+    /// - [`Vec<String>`]: abbreviation for each input word (empty string when none).
     pub(crate) fn find(words: &[&str]) -> Vec<String> {
         if words.is_empty() {
             return Vec::new();
@@ -862,8 +781,7 @@ mod tests {
         );
     }
 
-    // Tests for newly extracted helpers to keep their behavior covered and
-    // ensure each function stays under ~50 lines.
+    // Helper tests for small extracted functions.
     #[test]
     fn test_per_state_work_and_merge() {
         let finder = AbbrevFinder::new(&["abca", "aba"]);
