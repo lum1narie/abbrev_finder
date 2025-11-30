@@ -4,6 +4,12 @@
 
 Rust CLI prototype that will compute minimal unique abbreviations for a list of words. `src/main.rs` is the entry point (currently a stub that prints `Hello Rust!`), and `src/finder.rs` hosts `AbbrevFinder` with lookup-table helpers and unit tests describing the expected behavior.
 
+Note: CLI behavior and true implementation file locations
+- CLI behavior: by default the program prints one line per input "word: abbrev".
+  When run with `--raw` it prints a single space-separated line of abbreviations.
+  Empty abbreviations are displayed as `_`.
+- True implementation files: core finder implementation lives under `src/finder/`.
+
 ## Tech Stack
 
 - **Language:** Rust
