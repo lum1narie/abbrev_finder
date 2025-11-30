@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 use smallvec::SmallVec;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AbbrevFinder {
@@ -27,6 +27,25 @@ pub(crate) struct AbbrevFinder {
     /// position `pos`, where the next character can be found without scanning
     /// the word string repeatedly.
     position_maps: Vec<Vec<HashMap<char, usize>>>,
+
+    /// Per-position cached unique character lists.
+    ///
+    /// - `position_chars[i][pos]` is a Vec<char> of the distinct characters that
+    ///   appear at or after `pos` in `words[i]`. This is computed once at
+    ///   construction time to avoid iterating HashMap keys repeatedly during BFS.
+    /// - Each per-word vector has `words[i].len() + 1` entries; the final entry
+    ///   is empty.
+    ///
+    /// Having this cache lets `next_chars` iterate precomputed small vectors
+    /// rather than traversing and cloning HashMap keys repeatedly.
+    position_chars: Vec<Vec<Vec<char>>>,
+
+    /// Precomputed indices of words that are a subsequence of some other word.
+    ///
+    /// This is computed once in `new()` because the result is deterministic and
+    /// does not change for the lifetime of the finder. It mirrors what the old
+    /// `find_subsequence` computed on demand.
+    subsequence_indices: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -81,6 +100,26 @@ impl AbbrevFinder {
         tables
     }
 
+    /// Build per-position unique character vectors to accelerate `next_chars`.
+    ///
+    /// For each word and for each position `pos` this creates a Vec<char> of the
+    /// distinct characters that appear at or after `pos`. The vectors are kept
+    /// in stable (sorted) order to make iteration deterministic.
+    fn build_position_chars_from_maps(maps: &[Vec<HashMap<char, usize>>]) -> Vec<Vec<Vec<char>>> {
+        let mut tables: Vec<Vec<Vec<char>>> = Vec::with_capacity(maps.len());
+        for per_word_maps in maps {
+            let mut table: Vec<Vec<char>> = Vec::with_capacity(per_word_maps.len());
+            // For each position map, collect its keys, sort for determinism.
+            for map in per_word_maps.iter() {
+                let mut v: Vec<char> = map.keys().cloned().collect();
+                v.sort_unstable();
+                table.push(v);
+            }
+            tables.push(table);
+        }
+        tables
+    }
+
     /// Constructs the BFS seed state with an empty key and all words unexplored.
     ///
     /// Returns:
@@ -95,18 +134,49 @@ impl AbbrevFinder {
         }
     }
 
+    /// Find indices of words that are a subsequence of at least one other word
+    /// in the collection. This uses only the precomputed `position_maps` via
+    /// `occurrence_vector_for` and does not inspect raw word strings.
+    ///
+    /// Returns:
+    /// - [`Vec<usize>`]: indices i such that there exists j != i where
+    /// words[i] is a subsequence of words[j].
+    fn init_find_subsequence(&self) -> Vec<usize> {
+        let mut res: Vec<usize> = Vec::new();
+        let n = self.words.len();
+        for i in 0..n {
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                // occurrence_vector_for returns empty vec on non-match.
+                let occ = self.occurrence_vector_for(j, &self.words[i]);
+                if !occ.is_empty() {
+                    res.push(i);
+                    break;
+                }
+            }
+        }
+        res
+    }
+
     /// Creates an `AbbrevFinder` backed by cloned words and their lookup maps.
     ///
     /// Arguments:
     ///
     /// - `words`: The words that should be abbreviated.
     fn new(words: &[&str]) -> Self {
-        let cloned = words.iter().map(|word| word.to_string()).collect();
+        let cloned: Vec<String> = words.iter().map(|word| word.to_string()).collect();
         let position_maps = Self::build_position_maps(words);
-        Self {
+        let position_chars = Self::build_position_chars_from_maps(&position_maps);
+        let mut result = Self {
             words: cloned,
             position_maps,
-        }
+            position_chars,
+            subsequence_indices: Vec::new(),
+        };
+        result.subsequence_indices = result.init_find_subsequence();
+        result
     }
 
     /// Returns the next BFS state when extending `current` with `next_char`.
@@ -267,26 +337,47 @@ impl AbbrevFinder {
     /// - Use SmallVec<[char; 16]> with linear duplicate check to avoid HashSet
     ///   allocations and hashing overhead while remaining Unicode-correct.
     fn next_chars(&self, positions: &[PositionState]) -> Vec<char> {
-        // SmallVec keeps small number of chars on the stack and avoids heap allocs
-        // in the common case. Linear contains() is fine because candidate count
-        // per-level is expected to be small.
+        // Use precomputed per-position character vectors to avoid iterating
+        // HashMap keys and allocating per-call.
+        //
+        // We keep SmallVec for the final candidate list to prefer stack allocation
+        // for the common small-branch case. Duplicates are avoided by a local
+        // HashSet used only when the candidate count grows beyond the SmallVec
+        // fast path; this keeps the common-case overhead low while remaining
+        // correct for Unicode.
         let mut candidates: SmallVec<[char; 16]> = SmallVec::new();
+        let mut need_set = false;
+        let mut seen_set: HashSet<char> = HashSet::new();
+
         for (index, position) in positions.iter().enumerate() {
             let search_start = match position {
                 PositionState::Matched(pos) => pos + 1,
                 PositionState::Unexplored => 0,
                 PositionState::Exhausted => continue,
             };
-            if search_start >= self.position_maps[index].len() {
+            if search_start >= self.position_chars[index].len() {
                 continue;
             }
-            // insert each character seen at or after search_start into the smallvec
-            for (&ch, _) in self.position_maps[index][search_start].iter() {
-                if !candidates.contains(&ch) {
-                    candidates.push(ch);
+            for &ch in self.position_chars[index][search_start].iter() {
+                if !need_set {
+                    if !candidates.contains(&ch) {
+                        candidates.push(ch);
+                        if candidates.len() >= 16 {
+                            // switch to HashSet to avoid O(n^2) behavior for many candidates
+                            need_set = true;
+                            for c in candidates.iter().cloned() {
+                                let _ = seen_set.insert(c);
+                            }
+                        }
+                    }
+                } else {
+                    if seen_set.insert(ch) {
+                        candidates.push(ch);
+                    }
                 }
             }
         }
+
         candidates.into_iter().collect()
     }
 
@@ -416,6 +507,32 @@ impl AbbrevFinder {
         if can_prune {
             // Skip expanding this state; move to next BFS candidate.
             return;
+        }
+
+        // Additional pruning:
+        // Let `unmatched_indices` be the matched word indices that do NOT already
+        // have a recorded result strictly shorter than the current key.
+        // If every such index is known (via `find_subsequence`) to be a subsequence
+        // of some other word, then this state cannot produce a shorter unique
+        // abbreviation for any of them and can be pruned.
+        let unmatched_indices: Vec<usize> = matched_indices
+            .iter()
+            .cloned()
+            .filter(|&i| {
+                // keep indices that do NOT have an existing strictly-shorter result
+                !results[i]
+                    .as_ref()
+                    .map_or(false, |existing| existing.len() < key_len)
+            })
+            .collect();
+
+        if !unmatched_indices.is_empty() {
+            let subseqs = &self.subsequence_indices;
+            if unmatched_indices.iter().all(|idx| subseqs.contains(idx)) {
+                // All remaining candidates are known subsequences elsewhere;
+                // prune this state.
+                return;
+            }
         }
 
         // Otherwise expand children in a deterministic, position-preference order.
@@ -850,6 +967,12 @@ mod tests {
     }
 
     #[test]
+    fn test_init_find_subsequence() {
+        let finder = AbbrevFinder::new(&["ab", "bcd", "abc", "xbc", "bcd"]);
+        assert_eq!(finder.init_find_subsequence(), vec![0, 1, 4]);
+    }
+
+    #[test]
     fn test_next_chars() {
         let finder = AbbrevFinder::new(&["abca", "bcab"]);
         let positions = vec![PositionState::Unexplored, PositionState::Unexplored];
@@ -865,6 +988,26 @@ mod tests {
         assert_eq!(chars_after_c.len(), 2);
         assert!(chars_after_c.contains(&'a'));
         assert!(chars_after_c.contains(&'b'));
+    }
+
+    #[test]
+    fn test_build_position_chars() {
+        let finder = AbbrevFinder::new(&["abca", "bcab"]);
+        // For word "abca" length 4 there should be 5 position entries
+        assert_eq!(finder.position_chars[0].len(), 5);
+        // position 0 must contain at least {'a','b','c'}
+        let p0 = &finder.position_chars[0][0];
+        assert_eq!(p0.len(), 3);
+        assert!(p0.contains(&'a'));
+        assert!(p0.contains(&'b'));
+        assert!(p0.contains(&'c'));
+
+        let p1 = &finder.position_chars[1][2];
+        assert_eq!(p1.len(), 2);
+        assert!(p1.contains(&'a'));
+        assert!(p1.contains(&'b'));
+        // the final sentinel position should be empty
+        assert!(finder.position_chars[0][4].is_empty());
     }
 
     #[test]
