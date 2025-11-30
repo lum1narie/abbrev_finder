@@ -1,3 +1,10 @@
+/// CLI for computing minimal unique abbreviations for a list of words.
+///
+/// Accepts positional words and prints either:
+/// - one line per word "word: abbrev" (default), or
+/// - a single raw space-separated line when `--raw` is used.
+///
+/// Empty abbreviations are displayed as `_`.
 mod finder;
 
 use clap::Parser;
@@ -27,7 +34,7 @@ fn main() {
     }
 
     // Convert to Vec<&str> for AbbrevFinder::find
-    let words_ref: Vec<&str> = opt.words.iter().map(|s| s.as_str()).collect();
+    let words_ref: Vec<&str> = opt.words.iter().map(String::as_str).collect();
 
     // Compute abbreviations
     let abbrevs = finder::AbbrevFinder::find(&words_ref);
@@ -43,7 +50,7 @@ fn main() {
         // Default behavior: one line per word "word: abbrev"
         for (word, abbrev) in words_ref.iter().zip(abbrevs.into_iter()) {
             let display = if abbrev.is_empty() { NOT_FOUND } else { &abbrev };
-            println!("{}: {}", word, display);
+            println!("{word}: {display}");
         }
     }
 }
